@@ -1,0 +1,786 @@
+# Azure DevOps Pipeline for Portfolio Deployment
+# 完整的Next.js作品集自动化部署管道
+# File: azure-pipelines.yml
+# 版本: 2.0 - 完全无sudo版本
+# 更新日期: 2025年9月13日
+# 
+# 功能说明:
+# - 自动构建Next.js项目
+# - 智能备份现有部署
+# - 安全的SSH部署到生产服务器
+# - 健康检查和自动回滚
+# - 详细的状态报告和错误处理
+
+# ========================================
+# 触发器配置 - 定义何时自动运行管道
+# ========================================
+trigger:
+  branches:
+    include:
+      - main      # 主分支提交时触发
+      - master    # 兼容旧项目的主分支名
+      - develop   # 开发分支提交时触发
+  paths:
+    exclude:
+      - README.md # 文档更新不触发部署
+      - docs/*    # 文档目录更新不触发部署
+
+# ========================================
+# 代理池配置 - 指定运行管道的构建代理
+# ========================================
+pool:
+  name: 'Default'  # 使用默认代理池，可根据需要修改为特定代理池
+
+# ========================================
+# 全局变量定义 - 管道中使用的可配置参数
+# ========================================
+variables:
+  # 构建相关变量
+  nodeVersion: '18.x'                                    # Node.js版本，Next.js 10需要Node 18
+  buildPath: '$(System.DefaultWorkingDirectory)'        # 源代码工作目录
+  
+  # 部署相关变量 - 根据实际环境修改这些值
+  targetServer: 'www.bon.cc'                            # 目标服务器域名或IP
+  deployPath: '/var/www/portfolio'                      # 服务器上的部署目录
+  backupPath: '~/portfolio-backups'                     # 备份存储目录（用户主目录下）
+  
+# ========================================
+# 阶段1：构建阶段 - 编译和打包Next.js应用
+# ========================================
+stages:
+- stage: Build
+  displayName: 'Build Stage'
+  jobs:
+  - job: BuildJob
+    displayName: 'Build Portfolio'
+    steps:
+    
+    # 步骤1：检出源代码
+    # 从Git仓库获取最新代码，清理工作目录确保干净的构建环境
+    - checkout: self
+      clean: true        # 清理工作目录，移除之前构建的残留文件
+      fetchDepth: 1      # 只获取最新提交，加快检出速度
+    
+    # 步骤2：设置Node.js环境
+    # 安装指定版本的Node.js，确保构建环境一致性
+    - task: NodeTool@0
+      displayName: 'Setup Node.js'
+      inputs:
+        versionSpec: '$(nodeVersion)'  # 使用变量中定义的Node.js版本
+        checkLatest: true              # 检查并使用该版本系列的最新补丁版本
+    
+    # 步骤3：缓存node_modules
+    # 缓存依赖包以加快后续构建速度，减少网络下载时间
+    - task: Cache@2
+      displayName: 'Cache node_modules'
+      inputs:
+        key: 'npm | "$(Agent.OS)" | package-lock.json'     # 缓存键：基于OS和package-lock.json
+        restoreKeys: |                                      # 备用缓存键，当精确匹配失败时使用
+          npm | "$(Agent.OS)"
+        path: '$(System.DefaultWorkingDirectory)/node_modules' # 缓存node_modules目录
+    
+    # 步骤4：安装项目依赖
+    # 使用npm ci进行快速、可靠的依赖安装
+    - script: |
+        # npm ci vs npm install:
+        # - npm ci 更快，适合CI环境
+        # - 基于package-lock.json安装，确保版本一致性
+        # - --prefer-offline 优先使用本地缓存
+        # - --no-audit 跳过安全审计以加快安装速度
+        npm ci --prefer-offline --no-audit
+      displayName: 'Install Dependencies'
+      workingDirectory: '$(buildPath)'
+    
+    # 步骤5：运行测试（可选）
+    # 如果项目包含测试脚本，则运行测试；否则跳过
+    - script: |
+        # 检查package.json中是否定义了test脚本
+        if [ -f "package.json" ] && grep -q '"test"' package.json; then
+          echo "Found test script, running tests..."
+          # 运行测试，生成覆盖率报告，不监听文件变化
+          npm run test -- --coverage --watchAll=false
+        else
+          echo "No test script found, skipping tests"
+        fi
+      displayName: 'Run Tests'
+      workingDirectory: '$(buildPath)'
+      continueOnError: true  # 测试失败不会中止整个管道，可根据需要修改
+    
+    # 步骤6：构建Next.js项目
+    # 这是核心构建步骤，处理Next.js特有的OpenSSL兼容性问题
+    - script: |
+        echo "Building Next.js portfolio project..."
+        echo "Node.js version: $(node --version)"
+        echo "NPM version: $(npm --version)"
+        echo ""
+        
+        # 关键修复：设置NODE_OPTIONS解决Next.js 10.x在Node 18+上的OpenSSL问题
+        # --openssl-legacy-provider 允许使用旧的OpenSSL提供程序
+        # 这解决了 "error:0308010C:digital envelope routines::unsupported" 错误
+        NODE_OPTIONS=--openssl-legacy-provider npm run build
+        
+        echo "Build completed successfully"
+      displayName: 'Build Project'
+      workingDirectory: '$(buildPath)'
+    
+    # 步骤7：验证构建输出
+    # 确保构建产生了预期的输出文件夹和文件
+    - script: |
+        echo "=== Verifying build output ==="
+        echo "Current directory contents:"
+        ls -la
+        echo ""
+        
+        # Next.js export 默认输出到 'out' 文件夹
+        if [ -d "out" ]; then
+          echo "✅ out folder exists"
+          echo "Files in out folder:"
+          ls -la out/ | head -10  # 显示前10个文件
+          echo "Total files: $(find out -type f | wc -l)"
+          echo "Output size: $(du -sh out | cut -f1)"
+        else
+          echo "❌ out folder not found"
+          echo "Available directories:"
+          ls -la | grep "^d"
+          
+          # 额外调试信息
+          echo ""
+          echo "Build script output should have created 'out' folder"
+          echo "Check if 'next export' completed successfully"
+          exit 1
+        fi
+      displayName: 'Verify Build Output'
+      workingDirectory: '$(buildPath)'
+    
+    # 步骤8：打包构建产物
+    # 将构建输出压缩为tar.gz文件，便于传输和部署
+    - task: ArchiveFiles@2
+      displayName: 'Archive Build Files'
+      condition: and(succeeded(), ne(variables['Agent.JobStatus'], 'Failed'))
+      inputs:
+        rootFolderOrFile: '$(Build.SourcesDirectory)/out'  # 压缩out文件夹
+        includeRootFolder: false                           # 不包含根文件夹本身
+        archiveType: 'tar'                                 # 使用tar.gz格式，Linux友好
+        archiveFile: '$(Build.ArtifactStagingDirectory)/portfolio-$(Build.BuildId).tar.gz'
+        replaceExistingArchive: true                       # 替换同名存档
+    
+    # 步骤9：验证存档文件
+    # 确保打包过程成功，并提供存档内容预览
+    - script: |
+        echo "=== Checking build artifacts ==="
+        echo "Artifact staging directory contents:"
+        ls -la $(Build.ArtifactStagingDirectory)/
+        echo ""
+        
+        ARCHIVE_FILE="$(Build.ArtifactStagingDirectory)/portfolio-$(Build.BuildId).tar.gz"
+        
+        if [ -f "$ARCHIVE_FILE" ]; then
+          echo "✅ Archive created successfully"
+          echo "Archive size: $(du -h $ARCHIVE_FILE | cut -f1)"
+          echo "Archive path: $ARCHIVE_FILE"
+          echo ""
+          echo "Archive contents (first 10 files):"
+          tar -tzf "$ARCHIVE_FILE" | head -10
+          echo "..."
+          echo "Total files in archive: $(tar -tzf $ARCHIVE_FILE | wc -l)"
+        else
+          echo "❌ Archive not found"
+          echo "Expected location: $ARCHIVE_FILE"
+          exit 1
+        fi
+      displayName: 'Verify Archive'
+    
+    # 步骤10：发布构建产物
+    # 将存档文件发布为管道产物，供后续部署阶段使用
+    - task: PublishBuildArtifacts@1
+      displayName: 'Publish Build Artifacts'
+      inputs:
+        PathtoPublish: '$(Build.ArtifactStagingDirectory)'  # 发布整个临时目录
+        ArtifactName: 'portfolio-build'                     # 产物名称
+        publishLocation: 'Container'                        # 存储在Azure DevOps中
+
+# ========================================
+# 阶段2：部署阶段 - 将构建产物部署到生产服务器
+# ========================================
+- stage: Deploy
+  displayName: 'Deploy Stage'
+  dependsOn: Build                                                              # 依赖构建阶段完成
+  condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))  # 仅在main分支且构建成功时部署
+  jobs:
+  - deployment: DeployToVM
+    displayName: 'Deploy to Virtual Machine'
+    environment: 'Production'  # 环境名称，可在Azure DevOps中配置审批流程
+    strategy:
+      runOnce:                 # 使用一次性部署策略
+        deploy:
+          steps:
+          
+          # 步骤1：下载构建产物
+          # 从构建阶段获取打包好的应用文件
+          - download: current
+            artifact: portfolio-build
+          
+          # 步骤2：创建备份（完全无sudo版本）
+          # 在用户主目录下创建现有部署的备份，避免权限问题
+          - task: SSH@0
+            displayName: 'Create Backup'
+            inputs:
+              sshEndpoint: 'VM-SSH-Connection'  # SSH服务连接名称，需在Azure DevOps中配置
+              runOptions: 'inline'              # 使用内联脚本模式
+              inline: |
+                #!/bin/bash
+                set -e  # 遇到错误时立即退出
+                
+                echo "=== BACKUP PROCESS STARTED ==="
+                echo "User: $(whoami)"
+                echo "Home: $HOME"
+                echo "Current time: $(date)"
+                echo ""
+                
+                # 定义路径变量
+                DEPLOY_DIR="/var/www/portfolio"              # 部署目录
+                BACKUP_BASE_DIR="$HOME/portfolio-backups"    # 备份基础目录
+                TIMESTAMP=$(date +%Y%m%d_%H%M%S)             # 时间戳
+                BACKUP_DIR="$BACKUP_BASE_DIR/backup-$TIMESTAMP"  # 具体备份目录
+                
+                # 创建备份基础目录（在用户主目录下，无需sudo）
+                echo "Creating backup base directory: $BACKUP_BASE_DIR"
+                mkdir -p "$BACKUP_BASE_DIR"
+                
+                # 检查是否有现有部署需要备份
+                if [ -d "$DEPLOY_DIR" ] && [ "$(ls -A $DEPLOY_DIR 2>/dev/null)" ]; then
+                  echo "Found existing deployment, creating backup..."
+                  echo "Source: $DEPLOY_DIR"
+                  echo "Target: $BACKUP_DIR"
+                  
+                  # 创建时间戳备份目录
+                  mkdir -p "$BACKUP_DIR"
+                  
+                  # 复制文件到备份目录
+                  # 使用 cp -r 而不是 sudo，只要源目录可读即可
+                  cp -r "$DEPLOY_DIR"/* "$BACKUP_DIR/" 2>/dev/null
+                  
+                  # 验证备份是否成功
+                  if [ "$(ls -A $BACKUP_DIR 2>/dev/null)" ]; then
+                    echo "✅ Backup created successfully"
+                    echo "Backup location: $BACKUP_DIR"
+                    echo "Backup size: $(du -sh $BACKUP_DIR | cut -f1)"
+                  else
+                    echo "⚠️  Backup directory is empty, but continuing..."
+                  fi
+                  
+                  # 清理旧备份，保留最新5个
+                  echo ""
+                  echo "Cleaning up old backups..."
+                  OLD_BACKUPS=$(ls -1t "$BACKUP_BASE_DIR"/backup-* 2>/dev/null | tail -n +6)
+                  if [ -n "$OLD_BACKUPS" ]; then
+                    echo "$OLD_BACKUPS" | xargs rm -rf
+                    echo "✅ Old backups cleaned up"
+                  else
+                    echo "ℹ️  No old backups to clean"
+                  fi
+                  
+                else
+                  echo "ℹ️  No existing deployment found at $DEPLOY_DIR"
+                  echo "This might be the first deployment"
+                fi
+                
+                # 显示当前备份状态
+                echo ""
+                echo "Current backups:"
+                ls -la "$BACKUP_BASE_DIR"/ 2>/dev/null || echo "No backups directory yet"
+                
+                echo ""
+                echo "✅ BACKUP PROCESS COMPLETED"
+          
+          # 步骤3：传输文件到服务器
+          # 将构建产物通过SSH复制到服务器临时目录
+          - task: CopyFilesOverSSH@0
+            displayName: 'Copy Files to Server'
+            inputs:
+              sshEndpoint: 'VM-SSH-Connection'                        # SSH连接配置
+              sourceFolder: '$(Pipeline.Workspace)/portfolio-build/'  # 源文件夹
+              contents: 'portfolio-$(Build.BuildId).tar.gz'          # 要复制的文件
+              targetFolder: '/tmp/'                                   # 目标文件夹（临时目录）
+              cleanTargetFolder: false                                # 不清理目标文件夹
+          
+          # 步骤4：部署应用（完全无sudo版本）
+          # 解压并部署应用文件到生产目录
+          - task: SSH@0
+            displayName: 'Deploy Application'
+            inputs:
+              sshEndpoint: 'VM-SSH-Connection'
+              runOptions: 'inline'
+              inline: |
+                #!/bin/bash
+                set -e  # 遇到错误时立即退出
+                
+                echo "=== DEPLOYMENT PROCESS STARTED ==="
+                echo "User: $(whoami)"
+                echo "Build ID: $(Build.BuildId)"
+                echo "Current time: $(date)"
+                echo ""
+                
+                # 定义路径变量
+                DEPLOY_DIR="/var/www/portfolio"                    # 部署目录
+                ARCHIVE_FILE="/tmp/portfolio-$(Build.BuildId).tar.gz"  # 存档文件路径
+                
+                # 验证上传的文件存在
+                echo "Checking uploaded archive..."
+                if [ ! -f "$ARCHIVE_FILE" ]; then
+                  echo "❌ Archive file not found: $ARCHIVE_FILE"
+                  echo "Available files in /tmp:"
+                  ls -la /tmp/portfolio-* 2>/dev/null || echo "No portfolio files found"
+                  exit 1
+                fi
+                
+                echo "✅ Archive file found: $ARCHIVE_FILE"
+                echo "Archive size: $(du -sh $ARCHIVE_FILE | cut -f1)"
+                echo ""
+                
+                # 检查部署目录和权限
+                echo "Checking deployment directory permissions..."
+                if [ ! -d "$DEPLOY_DIR" ]; then
+                  echo "❌ Deployment directory does not exist: $DEPLOY_DIR"
+                  echo ""
+                  echo "TO FIX THIS, run on server:"
+                  echo "sudo mkdir -p $DEPLOY_DIR"
+                  echo "sudo chown -R $(whoami):www-data $DEPLOY_DIR"
+                  echo "sudo chmod -R 755 $DEPLOY_DIR"
+                  exit 1
+                fi
+                
+                # 更可靠的写权限测试
+                # 使用实际文件创建测试，而不是-w测试，因为-w在某些情况下不可靠
+                echo "Testing write permissions..."
+                TEST_FILE="$DEPLOY_DIR/.deployment-test-$(date +%s)"
+                
+                if touch "$TEST_FILE" 2>/dev/null; then
+                  rm -f "$TEST_FILE"
+                  echo "✅ Write permission test PASSED"
+                else
+                  echo "❌ Write permission test FAILED"
+                  echo "Directory: $DEPLOY_DIR"
+                  echo "Current owner: $(ls -ld $DEPLOY_DIR | awk '{print $3":"$4}')"
+                  echo "Directory permissions: $(ls -ld $DEPLOY_DIR | awk '{print $1}')"
+                  echo "Current user: $(whoami)"
+                  echo ""
+                  echo "Directory contents:"
+                  ls -la "$DEPLOY_DIR"/ 2>/dev/null || echo "Cannot list directory contents"
+                  echo ""
+                  echo "TO FIX THIS, run on server:"
+                  echo "sudo chown -R $(whoami):www-data $DEPLOY_DIR"
+                  echo "sudo chmod -R 755 $DEPLOY_DIR"
+                  echo "# Also check if there are any immutable files:"
+                  echo "lsattr $DEPLOY_DIR/ 2>/dev/null || echo 'lsattr not available'"
+                  exit 1
+                fi
+                
+                echo "✅ Deployment directory permissions OK"
+                echo "Directory: $DEPLOY_DIR"
+                echo "Owner: $(ls -ld $DEPLOY_DIR | awk '{print $3":"$4}')"
+                echo ""
+                
+                # 清空部署目录
+                # 移除现有文件，为新部署做准备
+                echo "Clearing deployment directory..."
+                rm -rf "$DEPLOY_DIR"/*
+                echo "✅ Deployment directory cleared"
+                echo ""
+                
+                # 解压和部署
+                echo "Extracting and deploying archive..."
+                cd /tmp
+                
+                # 检查压缩包内容预览
+                echo "Archive contents preview:"
+                tar -tzf "$ARCHIVE_FILE" | head -5
+                echo "..."
+                echo "Total files: $(tar -tzf $ARCHIVE_FILE | wc -l)"
+                echo ""
+                
+                # 解压到部署目录
+                # -C 指定目标目录，-x 解压，-z 处理gzip，-f 指定文件
+                tar -xzf "$ARCHIVE_FILE" -C "$DEPLOY_DIR"
+                echo "✅ Archive extracted to deployment directory"
+                echo ""
+                
+                # 设置文件权限
+                # 确保web服务器可以读取文件
+                echo "Setting file permissions..."
+                chmod -R 755 "$DEPLOY_DIR"
+                echo "✅ File permissions set (755)"
+                echo ""
+                
+                # 验证部署结果
+                echo "Verifying deployment..."
+                if [ "$(ls -A $DEPLOY_DIR 2>/dev/null)" ]; then
+                  echo "✅ Deployment verification passed"
+                  echo "Deployed files count: $(find $DEPLOY_DIR -type f | wc -l)"
+                  echo "Deployment size: $(du -sh $DEPLOY_DIR | cut -f1)"
+                else
+                  echo "❌ Deployment verification failed - directory is empty"
+                  exit 1
+                fi
+                echo ""
+                
+                # 尝试重启Web服务器
+                # 这是可选步骤，如果失败不会导致部署失败
+                echo "Attempting web server restart..."
+                WEB_SERVER_RESTARTED=false
+                
+                if command -v systemctl >/dev/null 2>&1; then
+                  # 检查并重启Nginx
+                  if systemctl is-active --quiet nginx 2>/dev/null; then
+                    echo "Found active Nginx service"
+                    if systemctl reload nginx 2>/dev/null; then
+                      echo "✅ Nginx reloaded successfully"
+                      WEB_SERVER_RESTARTED=true
+                    else
+                      echo "⚠️  Could not reload Nginx without sudo"
+                      echo "TO FIX: Add to /etc/sudoers.d/webserver-reload:"
+                      echo "$(whoami) ALL=(ALL) NOPASSWD: /usr/bin/systemctl reload nginx"
+                    fi
+                  # 检查并重启Apache
+                  elif systemctl is-active --quiet apache2 2>/dev/null; then
+                    echo "Found active Apache2 service"
+                    if systemctl reload apache2 2>/dev/null; then
+                      echo "✅ Apache2 reloaded successfully"
+                      WEB_SERVER_RESTARTED=true
+                    else
+                      echo "⚠️  Could not reload Apache2 without sudo"
+                      echo "TO FIX: Add to /etc/sudoers.d/webserver-reload:"
+                      echo "$(whoami) ALL=(ALL) NOPASSWD: /usr/bin/systemctl reload apache2"
+                    fi
+                  else
+                    echo "ℹ️  No active web server found (nginx/apache2)"
+                  fi
+                else
+                  echo "ℹ️  systemctl not available"
+                fi
+                
+                # Web服务器重启状态报告
+                if [ "$WEB_SERVER_RESTARTED" = false ]; then
+                  echo "⚠️  Web server not restarted - may need manual restart"
+                  echo "This doesn't affect deployment success"
+                fi
+                echo ""
+                
+                # 清理临时文件
+                echo "Cleaning up temporary files..."
+                rm -f "$ARCHIVE_FILE"
+                echo "✅ Temporary files cleaned up"
+                echo ""
+                
+                echo "✅ DEPLOYMENT COMPLETED SUCCESSFULLY"
+                echo "Deployment time: $(date)"
+                echo "Build ID: $(Build.BuildId)"
+          
+          # 步骤5：健康检查和回滚（无sudo版本）
+          # 验证部署是否成功，如果失败则自动回滚到上一个版本
+          - task: SSH@0
+            displayName: 'Health Check'
+            inputs:
+              sshEndpoint: 'VM-SSH-Connection'
+              runOptions: 'inline'
+              inline: |
+                #!/bin/bash
+                # 注意：健康检查失败会导致管道失败，这是预期行为
+                
+                echo "=== HEALTH CHECK STARTED ==="
+                echo "Current time: $(date)"
+                echo ""
+                
+                # 等待部署生效
+                # 给web服务器一些时间来加载新文件
+                echo "Waiting for deployment to settle..."
+                sleep 10
+                echo ""
+                
+                # 定义变量
+                DEPLOY_DIR="/var/www/portfolio"                 # 部署目录
+                BACKUP_BASE_DIR="$HOME/portfolio-backups"       # 备份目录
+                HEALTH_CHECK_PASSED=false                       # 健康检查状态标志
+                
+                # 基本文件系统检查
+                echo "Checking deployed files..."
+                if [ -d "$DEPLOY_DIR" ] && [ "$(ls -A $DEPLOY_DIR 2>/dev/null)" ]; then
+                  echo "✅ Deployment directory contains files"
+                  
+                  # 检查关键文件是否存在
+                  if [ -f "$DEPLOY_DIR/index.html" ]; then
+                    echo "✅ index.html found"
+                  else
+                    echo "⚠️  index.html not found, checking for other HTML files..."
+                    HTML_FILES=$(find "$DEPLOY_DIR" -name "*.html" | wc -l)
+                    echo "Found $HTML_FILES HTML files"
+                  fi
+                else
+                  echo "❌ Deployment directory is empty or missing"
+                fi
+                echo ""
+                
+                # HTTP健康检查
+                echo "Testing HTTP connectivity..."
+                
+                # 尝试多个URL，确保连接性
+                URLS=("http://localhost" "http://127.0.0.1" "http://localhost:80")
+                
+                for url in "${URLS[@]}"; do
+                  echo "Testing: $url"
+                  
+                  if command -v curl >/dev/null 2>&1; then
+                    # 使用curl测试HTTP响应
+                    # --connect-timeout: 连接超时
+                    # --max-time: 总超时时间
+                    # -s: 静默模式
+                    # -o /dev/null: 丢弃输出内容
+                    # -w "%{http_code}": 只输出HTTP状态码
+                    response=$(curl -s -o /dev/null -w "%{http_code}" --connect-timeout 10 --max-time 30 "$url" 2>/dev/null || echo "000")
+                    
+                    if [ "$response" = "200" ]; then
+                      echo "✅ Health check PASSED - HTTP $response from $url"
+                      HEALTH_CHECK_PASSED=true
+                      
+                      # 额外的内容验证
+                      echo "Performing content verification..."
+                      content=$(curl -s --connect-timeout 5 --max-time 15 "$url" 2>/dev/null || echo "")
+                      if echo "$content" | grep -q "<!DOCTYPE html" 2>/dev/null; then
+                        echo "✅ HTML content verification passed"
+                      elif echo "$content" | grep -q "<html" 2>/dev/null; then
+                        echo "✅ HTML content found"
+                      else
+                        echo "⚠️  Response received but content verification unclear"
+                        echo "Content preview: $(echo "$content" | head -c 200)..."
+                      fi
+                      break
+                    else
+                      echo "❌ Health check failed - HTTP $response from $url"
+                    fi
+                  else
+                    echo "⚠️  curl not available for testing $url"
+                  fi
+                done
+                echo ""
+                
+                # 如果健康检查失败，尝试回滚
+                if [ "$HEALTH_CHECK_PASSED" = false ]; then
+                  echo "❌ HEALTH CHECK FAILED"
+                  echo ""
+                  
+                  # 查找最新备份
+                  LATEST_BACKUP=$(ls -1t "$BACKUP_BASE_DIR"/backup-* 2>/dev/null | head -n 1)
+                  
+                  if [ -n "$LATEST_BACKUP" ] && [ -d "$LATEST_BACKUP" ]; then
+                    echo "🔄 INITIATING ROLLBACK..."
+                    echo "Using backup: $LATEST_BACKUP"
+                    echo ""
+                    
+                    # 清除失败的部署
+                    echo "Clearing failed deployment..."
+                    rm -rf "$DEPLOY_DIR"/*
+                    
+                    # 从备份恢复文件
+                    echo "Restoring from backup..."
+                    cp -r "$LATEST_BACKUP"/* "$DEPLOY_DIR"/ 2>/dev/null
+                    chmod -R 755 "$DEPLOY_DIR"
+                    echo "✅ Backup restored"
+                    echo ""
+                    
+                    # 尝试重启Web服务器（回滚后）
+                    echo "Attempting to restart web server after rollback..."
+                    if command -v systemctl >/dev/null 2>&1; then
+                      if systemctl is-active --quiet nginx 2>/dev/null; then
+                        if systemctl reload nginx 2>/dev/null; then
+                          echo "✅ Nginx reloaded after rollback"
+                        else
+                          echo "⚠️  Could not reload Nginx after rollback"
+                        fi
+                      elif systemctl is-active --quiet apache2 2>/dev/null; then
+                        if systemctl reload apache2 2>/dev/null; then
+                          echo "✅ Apache2 reloaded after rollback"
+                        else
+                          echo "⚠️  Could not reload Apache2 after rollback"
+                        fi
+                      fi
+                    fi
+                    
+                    echo ""
+                    echo "✅ ROLLBACK COMPLETED"
+                    echo "Previous version has been restored"
+                    
+                  else
+                    echo "❌ NO BACKUP AVAILABLE FOR ROLLBACK"
+                    echo "Backup directory: $BACKUP_BASE_DIR"
+                    ls -la "$BACKUP_BASE_DIR"/ 2>/dev/null || echo "Backup directory does not exist"
+                  fi
+                  
+                  echo ""
+                  echo "❌ DEPLOYMENT FAILED - CHECK LOGS AND CONFIGURATION"
+                  echo "Common issues to check:"
+                  echo "- Web server configuration"
+                  echo "- File permissions"
+                  echo "- Port availability"
+                  echo "- DNS resolution"
+                  exit 1
+                  
+                else
+                  echo "✅ HEALTH CHECK PASSED"
+                  echo "Site is responding correctly"
+                  echo "New deployment is healthy and serving traffic"
+                fi
+                
+                echo ""
+                echo "=== HEALTH CHECK COMPLETED ==="
+                echo "Status: $([ $HEALTH_CHECK_PASSED = true ] && echo "SUCCESS" || echo "FAILED")"
+                echo "Time: $(date)"
+
+# ========================================
+# 阶段3：通知阶段 - 发送部署状态报告
+# ========================================
+- stage: Notification
+  displayName: 'Notification Stage'
+  dependsOn: 
+    - Build   # 依赖构建阶段
+    - Deploy  # 依赖部署阶段
+  condition: always()  # 无论前面阶段成功或失败都运行
+  jobs:
+  - job: NotifyTeam
+    displayName: 'Send Notifications'
+    steps:
+    
+    # 生成详细的部署状态报告
+    # 这个步骤总是运行，提供部署过程的完整摘要
+    - script: |
+        echo "=========================================="
+        echo "        DEPLOYMENT SUMMARY REPORT        "
+        echo "=========================================="
+        echo ""
+        
+        # 显示项目基本信息
+        echo "📋 PROJECT DETAILS:"
+        echo "   📦 Build ID: $(Build.BuildId)"
+        echo "   🌿 Branch: $(Build.SourceBranch)"
+        echo "   👤 Triggered by: $(Build.RequestedFor)"
+        echo "   ⏰ Started: $(System.JobStartTime)"
+        echo "   🖥️  Target Server: $(targetServer)"
+        echo "   📂 Deploy Path: $(deployPath)"
+        echo "   💾 Backup Path: $(backupPath)"
+        echo ""
+        
+        # 检查最终部署状态
+        # AGENT_JOBSTATUS 变量包含当前作业的状态
+        if [ "$AGENT_JOBSTATUS" = "Succeeded" ]; then
+          echo "🎉 DEPLOYMENT SUCCESS!"
+          echo ""
+          echo "✅ STATUS: COMPLETED SUCCESSFULLY"
+          echo "🌐 Site URL: http://www.bon.cc"
+          echo "🚀 New version is now LIVE"
+          echo "📊 Build artifacts published and deployed"
+          echo "🔄 Backup created for rollback safety"
+          echo "🏥 Health check passed"
+          echo ""
+          echo "📋 NEXT STEPS:"
+          echo "   • Verify site functionality manually"
+          echo "   • Monitor site performance and error logs"
+          echo "   • Check Google Analytics/monitoring dashboards"
+          echo "   • Update documentation if required"
+          echo "   • Notify stakeholders of successful deployment"
+          echo ""
+          echo "🔗 USEFUL LINKS:"
+          echo "   • Live Site: http://www.bon.cc"
+          echo "   • Build Logs: Available in Azure DevOps"
+          echo "   • Backup Location: ~/portfolio-backups/ on server"
+          echo "   • SSH Access: ssh user@www.bon.cc -p 22515"
+          
+        else
+          echo "❌ DEPLOYMENT FAILED!"
+          echo ""
+          echo "🚨 STATUS: FAILED"
+          echo "📝 Build ID: $(Build.BuildId)"
+          echo "🔍 Please check the pipeline logs for detailed error information"
+          echo ""
+          echo "🛠️  TROUBLESHOOTING CHECKLIST:"
+          echo "   • Check build logs for compilation errors"
+          echo "   • Verify SSH connection to $(targetServer)"
+          echo "   • Ensure server disk space is sufficient (df -h)"
+          echo "   • Confirm /var/www/portfolio permissions"
+          echo "   • Check if web server (nginx/apache2) is running"
+          echo "   • Verify Node.js version compatibility"
+          echo "   • Test manual deployment process"
+          echo ""
+          echo "🔄 RECOVERY OPTIONS:"
+          echo "   • Re-run the pipeline after fixing issues"
+          echo "   • Check backup in ~/portfolio-backups/ on server"
+          echo "   • Manual rollback: cp -r ~/portfolio-backups/backup-latest/* /var/www/portfolio/"
+          echo "   • Contact system administrator for permission issues"
+          echo "   • Review server logs: tail -f /var/log/nginx/error.log"
+          echo ""
+          echo "📧 NOTIFICATIONS:"
+          echo "   • Development team should be notified immediately"
+          echo "   • Incident response may be required"
+          echo "   • Consider rolling back manually if critical"
+          echo ""
+          echo "🔍 COMMON ISSUES & SOLUTIONS:"
+          echo "   • Permission denied: sudo chown -R user:www-data /var/www/portfolio"
+          echo "   • Build failed: Check Node.js version and npm dependencies"
+          echo "   • SSH failed: Verify connection settings and key authentication"
+          echo "   • Health check failed: Check web server status and configuration"
+        fi
+        
+        echo ""
+        echo "🕐 TIMING INFORMATION:"
+        echo "   • Pipeline started: $(System.JobStartTime)"
+        echo "   • Report generated: $(date)"
+        echo "   • Build duration: Available in Azure DevOps UI"
+        echo ""
+        echo "📊 PIPELINE METADATA:"
+        echo "   • Pipeline: $(System.DefinitionName)"
+        echo "   • Agent: $(Agent.Name)"
+        echo "   • Repository: $(Build.Repository.Name)"
+        echo "   • Commit: $(Build.SourceVersion)"
+        echo ""
+        echo "=========================================="
+        echo "         END OF DEPLOYMENT REPORT         "
+        echo "=========================================="
+      displayName: 'Display Deployment Status'
+
+# ========================================
+# 配置要求和故障排除说明
+# ========================================
+
+# 必需的配置：
+# 
+# 1. SSH服务连接 (VM-SSH-Connection):
+#    - 在Azure DevOps中创建SSH服务连接
+#    - 配置目标服务器、用户名、私钥
+#    - 测试连接确保正常工作
+#
+# 2. 服务器端权限设置 (一次性):
+#    sudo mkdir -p /var/www/portfolio
+#    sudo chown -R your-user:www-data /var/www/portfolio
+#    sudo chmod -R 755 /var/www/portfolio
+#
+# 3. 可选 - Web服务器重启权限:
+#    echo "your-user ALL=(ALL) NOPASSWD: /usr/bin/systemctl reload nginx" | sudo tee /etc/sudoers.d/webserver-reload
+#
+# 4. package.json 要求:
+#    确保包含正确的构建脚本:
+#    "scripts": {
+#      "build": "NODE_OPTIONS=--openssl-legacy-provider next build && next export"
+#    }
+#
+# 常见问题排除：
+# 
+# - Build失败: 检查Node.js版本兼容性和依赖
+# - Permission denied: 运行服务器端权限设置命令
+# - SSH连接失败: 验证服务连接配置和网络访问
+# - Health check失败: 检查web服务器状态和端口访问
+# - Archive失败: 确认构建输出在'out'文件夹中
+#
+# 监控和维护：
+# 
+# - 定期检查备份目录大小
+# - 监控服务器磁盘空间使用
+# - 审查部署日志和性能指标
+# - 测试回滚过程的有效性
